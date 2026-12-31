@@ -2,16 +2,10 @@ name: Build and Push Container Images
 
 on:
   push:
-    branches: [main]
-    paths: ["tools/**"]
-    tags: ["*/*"]
-  pull_request:
-    paths: ["tools/**"]
-  workflow_dispatch:
+    branches: [test/b-final-20261231]
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -19,6 +13,9 @@ jobs:
   # ---------------------------------------------------------------------------
   detect:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
@@ -56,6 +53,8 @@ jobs:
               - 'tools/telseq/**'
             meme:
               - 'tools/meme/**'
+            crc:
+              - 'tools/crc/**'
             cnvkit:
               - 'tools/cnvkit/**'
             gridss:
@@ -168,6 +167,9 @@ jobs:
             if [[ "${{ steps.filter.outputs.meme }}" == "true" ]]; then
               INCLUDE="${INCLUDE}{\"tool\":\"meme\"},"
             fi
+            if [[ "${{ steps.filter.outputs.crc }}" == "true" ]]; then
+              INCLUDE="${INCLUDE}{\"tool\":\"crc\"},"
+            fi
             if [[ "${{ steps.filter.outputs.cnvkit }}" == "true" ]]; then
               INCLUDE="${INCLUDE}{\"tool\":\"cnvkit\"},"
             fi
@@ -248,14 +250,15 @@ jobs:
             fi
             if [[ "${{ steps.filter.outputs.funseq2 }}" == "true" ]]; then
               INCLUDE="${INCLUDE}{\"tool\":\"funseq2\"},"
+            fi
             if [[ "${{ steps.filter.outputs.immunelens }}" == "true" ]]; then
               INCLUDE="${INCLUDE}{\"tool\":\"immunelens\"},"
             fi
 
             # workflow_dispatch with no filter results: build all
             if [[ "${{ github.event_name }}" == "workflow_dispatch" && -z "$INCLUDE" ]]; then
-              INCLUDE='{"tool":"fastqc"},{"tool":"rose"},{"tool":"qdnaseq"},{"tool":"pyjaspar"},{"tool":"deeptools"},{"tool":"macs3"},{"tool":"tobias"},{"tool":"rgreat"},{"tool":"homer"},{"tool":"telomerehunter"},{"tool":"telseq"},{"tool":"meme"},{"tool":"cnvkit"},{"tool":"gridss"},{"tool":"svaba"},{"tool":"shatterseek"},{"tool":"mutect2"},{"tool":"strelka2"},{"tool":"wisecondorx"},{"tool":"bwa"},{"tool":"star"},{"tool":"intervene"},{"tool":"unibind-enrich"},{"tool":"remapennrich"},{"tool":"shallowhrd"},{"tool":"vcf2maf"},{"tool":"gistic2"},{"tool":"msisensor"},{"tool":"mosdepth"},{"tool":"oncodrivefml"},{"tool":"mutenricher"},{"tool":"larva"},{"tool":"activedriverwgs"},{"tool":"fishhook"},{"tool":"ncddetect"},{"tool":"mutspot"},{"tool":"driverpower"},{"tool":"digdriver"},{"tool":"funseq2"},'
-              INCLUDE='{"tool":"fastqc"},{"tool":"rose"},{"tool":"qdnaseq"},{"tool":"pyjaspar"},{"tool":"deeptools"},{"tool":"macs3"},{"tool":"tobias"},{"tool":"rgreat"},{"tool":"homer"},{"tool":"telomerehunter"},{"tool":"telseq"},{"tool":"meme"},{"tool":"cnvkit"},{"tool":"gridss"},{"tool":"svaba"},{"tool":"shatterseek"},{"tool":"mutect2"},{"tool":"strelka2"},{"tool":"wisecondorx"},{"tool":"bwa"},{"tool":"star"},{"tool":"intervene"},{"tool":"unibind-enrich"},{"tool":"remapennrich"},{"tool":"shallowhrd"},{"tool":"vcf2maf"},{"tool":"gistic2"},{"tool":"msisensor"},{"tool":"mosdepth"},{"tool":"immunelens"},'
+              shopt -s nullglob
+              MATRIX=$(jq -cn --args '$ARGS.positional | map({tool: split("/")[1]})' tools/*/Dockerfile)
             fi
 
             if [[ -n "$INCLUDE" ]]; then
@@ -271,7 +274,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     needs: detect
-    if: needs.detect.outputs.matrix != '[]'
+    if: needs.detect.outputs.matrix == '[{"tool":"crc"}]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -286,14 +289,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       # --- Compute image tags ------------------------------------------------
       - name: Docker metadata
@@ -315,9 +310,42 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: tools/${{ matrix.tool }}
-          platforms: ${{ contains(fromJSON('["gistic2","mutenricher","larva","mutspot","driverpower","digdriver"]'), matrix.tool) && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
-          push: ${{ github.event_name != 'pull_request' }}
+          platforms: ${{ contains(fromJSON('["gistic2","mutenricher","larva","mutspot","driverpower","digdriver","crc"]'), matrix.tool) && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Check the built image
+        run: |
+          image=$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^ghcr.io/maherjerry/crc:' | head -1)
+          bash .github/tests/check_crc_image.sh "$image"
+      - name: Check the Dockerfile's own labels (built without the workflow's labels)
+        run: |
+          docker buildx build --load -t crc-dockerfile-labels:test tools/crc
+          docker image inspect --format '{{json .Config.Labels}}' crc-dockerfile-labels:test
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' crc-dockerfile-labels:test)" = "MIT AND LicenseRef-MEME"
+          echo "PASS  Dockerfile label org.opencontainers.image.licenses = MIT AND LicenseRef-MEME"
+      - name: "Negative test: a wrong MEME checksum must stop the build"
+        run: |
+          bad=$(printf '0%.0s' $(seq 64))
+          if docker buildx build --progress plain --target builder --build-arg MEME_SHA256="$bad" tools/crc > neg.log 2>&1; then
+            cat neg.log
+            echo "FAIL  the build succeeded with a wrong MEME_SHA256"
+            exit 1
+          fi
+          grep -F 'meme-5.5.9.tar.gz: FAILED' neg.log
+          grep -F 'computed checksum did NOT match' neg.log
+          if grep -q 'checking for gcc' neg.log; then echo "FAIL  the build went past the checksum"; exit 1; fi
+          echo "PASS  a wrong MEME_SHA256 stops the build at the checksum check, before unpacking"
+  matrix-tests:
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assert CRC routing and exercise all matrix cases
+        env:
+          ACTUAL: ${{ needs.detect.outputs.matrix }}
+        run: |
+          echo "$ACTUAL"
+          test "$ACTUAL" = '[{"tool":"crc"}]'
+          /usr/bin/python3 .github/tests/check.py
